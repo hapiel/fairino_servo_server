@@ -31,32 +31,47 @@ static constexpr const char* OSC_OUT_IP = "127.0.0.1";
 static constexpr int         OSC_OUT_PORT = 8000;
 static constexpr int         OSC_IN_PORT = 9000;
 
-static constexpr double CMD_T = 0.008;        // 125 Hz servo period (s)
-static constexpr double BUSY_WAIT_GUARD = 0.001;        // busy-wait last 1 ms
+static constexpr double CMD_T = 0.006;        // ~167 Hz servo period (s)
+static constexpr double BUSY_WAIT_GUARD = 0.0002;        // busy-wait last 0.2 ms
 
 // Speed limits (deg/s)
 static constexpr double MAX_SPEED_J123 = 149.0;
 static constexpr double MAX_SPEED_J456 = 179.0;
-// Acceleration limit (deg/s^2)
+// Hard acceleration limit (deg/s^2) - robot will never exceed this
 static constexpr double MAX_ACCEL = 4000.0;
-// Per-tick position deltas at max speed
-static constexpr double MAX_DPOS_J123 = MAX_SPEED_J123 * CMD_T;  // 1.192 deg
-static constexpr double MAX_DPOS_J456 = MAX_SPEED_J456 * CMD_T;  // 1.432 deg
 // Per-tick velocity delta at max accel
-static constexpr double MAX_DVEL_TICK = MAX_ACCEL * CMD_T;       // 32.0 deg/s
+static constexpr double MAX_DVEL_TICK = MAX_ACCEL * CMD_T;
 
-// Error move speed (deg/s) and derived per-tick limit
+// Error move speed (deg/s)
 static constexpr double ERROR_SPEED = 10.0;
-static constexpr double MAX_DPOS_ERROR = ERROR_SPEED * CMD_T;     // 0.08 deg
 
 // Thresholds
 static constexpr double ERROR_DIST_THRESH = 5.0;   // deg - triggers error move
 static constexpr double ERROR_CLEAR_THRESH = 5.0;   // deg - exits error move
 
-// Dropout extrapolation decay per tick
-static constexpr double DROPOUT_DECAY = 0.90;
-// After this many seconds without a packet, velocity is zeroed (hard stop)
-static constexpr double DROPOUT_TIMEOUT = 0.050;  // 50 ms ~ 6 ticks
+// After this many seconds without a packet, velocity decelerates to zero
+static constexpr double DROPOUT_TIMEOUT = 1.550;  // seconds
+// Deceleration rate applied during dropout (deg/s^2)
+static constexpr double DROPOUT_DECEL = 200.0;    // deg/s^2
+
+// ---- Velocity-based control tuning ----------------------------------------
+// VEL_DEADBAND: velocity errors smaller than this are ignored entirely.
+// This is the primary jitter filter - packet timing noise produces tiny
+// velocity fluctuations that never cross this threshold, so they are silently
+// discarded and the robot keeps coasting at its current speed.
+// Tune upward for smoother motion; downward for tighter OSC tracking.
+static constexpr double VEL_DEADBAND = 5.0;       // deg/s
+
+// VEL_GAIN: how aggressively to chase the OSC velocity each tick.
+// 1.0 = snap to desired velocity immediately (within accel limits).
+// 0.1 = approach it slowly over ~10 ticks.
+static constexpr double VEL_GAIN = 0.3;
+
+// POS_GAIN: soft spring pulling servo_pos back toward OSC position (1/s).
+// Prevents slow drift without causing jitter. Acts like a very weak
+// position controller layered under the velocity controller.
+// At 1.0 a 1-degree drift is corrected at 1 deg/s (closed in ~1 second).
+static constexpr double POS_GAIN = 2.0;           // deg/s per deg of error
 
 // Joint position limits (degrees)
 static constexpr double JOINT_MIN[6] = { -174.9, -264.9, -159.9, -264.9, -174.9, -359.9 };
@@ -92,6 +107,7 @@ struct SharedState {
     std::atomic<bool> robot_enable_requested{ false };
     std::atomic<bool> robot_disable_requested{ false };
     std::atomic<bool> stop_motion_requested{ false };
+    std::atomic<bool> reset_error_requested{ false };
 
     // --- Telemetry thread writes, Servo Loop reads ---
     std::mutex   telem_mutex;
@@ -107,6 +123,11 @@ struct SharedState {
     // --- Drag detection ---
     std::atomic<bool> drag_enter_detected{ false };  // telemetry -> servo loop
     std::atomic<bool> drag_exit_detected{ false };  // telemetry -> servo loop
+
+    // --- Runtime-tunable control params (atomic, set via OSC /servo/tune) ---
+    std::atomic<double> vel_deadband{ VEL_DEADBAND };
+    std::atomic<double> vel_gain{ VEL_GAIN };
+    std::atomic<double> pos_gain{ POS_GAIN };
 };
 
 static SharedState g_state;
@@ -362,6 +383,28 @@ static void osc_listener_thread() {
         else if (strcmp(address, "/robot/stop") == 0) {
             g_state.stop_motion_requested = true;
         }
+        else if (strcmp(address, "/robot/reset_errors") == 0) {
+            g_state.reset_error_requested = true;
+        }
+        else if (strcmp(address, "/servo/tune") == 0) {
+            // Expect 3 floats: vel_deadband, vel_gain, pos_gain
+            if (len < data_start + 12) continue;
+            float vd = read_be_float(buf, data_start + 0);
+            float vg = read_be_float(buf, data_start + 4);
+            float pg = read_be_float(buf, data_start + 8);
+            g_state.vel_deadband = (double)vd;
+            g_state.vel_gain = (double)vg;
+            g_state.pos_gain = (double)pg;
+            printf("[TUNE] vel_deadband=%.3f  vel_gain=%.3f  pos_gain=%.3f\n",
+                (double)vd, (double)vg, (double)pg);
+            // Echo back so the sender can confirm
+            char echo[256] = {};
+            int pos = osc_write_header(echo, "/servo/tune", ",fff");
+            pos = osc_write_float(echo, pos, vd);
+            pos = osc_write_float(echo, pos, vg);
+            pos = osc_write_float(echo, pos, pg);
+            osc_send(echo, pos);
+        }
     }
 }
 
@@ -496,10 +539,6 @@ static void telemetry_thread() {
 //  Helpers: clamp, max speed per joint
 // ============================================================
 
-static double max_dpos(int joint_idx) {
-    return (joint_idx < 3) ? MAX_DPOS_J123 : MAX_DPOS_J456;
-}
-
 static double clamp(double val, double lo, double hi) {
     if (val < lo) return lo;
     if (val > hi) return hi;
@@ -569,12 +608,12 @@ static void servo_loop_thread() {
     bool       error_move = false;   // sub-mode of RUNNING
 
     // Per-joint tracking
-    double servo_pos[6] = {};   // current commanded position
+    double servo_pos[6] = {};   // current commanded position (deg)
     double servo_vel[6] = {};   // current commanded velocity (deg/s)
 
-    // Snapshot of OSC target used this tick
-    double target[6] = {};
-    double target_vel[6] = {};
+    // Snapshot of OSC state for this tick (raw from shared state)
+    double osc_pos[6] = {};    // latest OSC target position
+    double osc_vel[6] = {};    // velocity derived from consecutive OSC packets
     double osc_time_snap = -1.0;
 
     // ExaxisPos / other ServoJ params
@@ -592,9 +631,7 @@ static void servo_loop_thread() {
         if (last_tick_end > 0.0 && since_last > CMD_T * 1.5) {
             printf("[SERVO] WARNING: loop overran by %.2f ms\n",
                 (since_last - CMD_T) * 1000.0);
-            // Skip this tick's ServoJ, go straight to sleep
             last_tick_end = now_sec();
-            // No sleep needed since we already overran
             continue;
         }
 
@@ -648,6 +685,13 @@ static void servo_loop_thread() {
             else
                 printf("[ROBOT] StopMotion called\n");
         }
+        if (g_state.reset_error_requested.exchange(false)) {
+            errno_t ret = g_robot->ResetAllError();
+            if (ret != 0)
+                printf("[ROBOT] ResetAllError failed: %d\n", ret);
+            else
+                printf("[ROBOT] ResetAllError called\n");
+        }
 
         // While in drag, do nothing else
         if (g_state.in_drag) {
@@ -692,8 +736,8 @@ static void servo_loop_thread() {
                         g_state.osc_received_time = -1.0;
                     }
                     memset(servo_vel, 0, sizeof(servo_vel));
-                    memcpy(target, servo_pos, sizeof(target));
-                    memset(target_vel, 0, sizeof(target_vel));
+                    memcpy(osc_pos, servo_pos, sizeof(osc_pos));
+                    memset(osc_vel, 0, sizeof(osc_vel));
                     osc_time_snap = -1.0;
                     cmdID = 0;
                     do_servo_move_start();
@@ -716,17 +760,14 @@ static void servo_loop_thread() {
             {
                 std::unique_lock<std::mutex> lock(g_state.osc_mutex, std::try_to_lock);
                 if (lock.owns_lock()) {
-                    memcpy(target, g_state.osc_target, sizeof(target));
-                    memcpy(target_vel, g_state.osc_velocity, sizeof(target_vel));
+                    memcpy(osc_pos, g_state.osc_target, sizeof(osc_pos));
+                    memcpy(osc_vel, g_state.osc_velocity, sizeof(osc_vel));
                     osc_time_snap = g_state.osc_received_time;
                 }
             }
 
-            // No OSC packet ever received: hold servo_pos, send nothing
+            // No OSC packet ever received: hold position, keep servo alive
             if (osc_time_snap < 0.0) {
-                memcpy(target, servo_pos, sizeof(target));
-                memset(target_vel, 0, sizeof(target_vel));
-                // Still send ServoJ to keep servo mode alive, but at current position
                 JointPos j_hold;
                 for (int i = 0; i < 6; i++) j_hold.jPos[i] = (float)servo_pos[i];
                 g_robot->ServoJ(&j_hold, &epos, acc, vel, (float)CMD_T, filterT, gain, cmdID, 1);
@@ -739,34 +780,18 @@ static void servo_loop_thread() {
                 continue;
             }
 
-            // Check if we have a fresh OSC packet this tick
             bool fresh = (osc_time_snap > 0.0 &&
                 (tick_start - osc_time_snap) < CMD_T * 1.5);
+            bool dropout = !fresh;
+            bool timed_out = (osc_time_snap > 0.0 &&
+                (tick_start - osc_time_snap) >= DROPOUT_TIMEOUT);
 
-            // If stale, extrapolate with velocity decay; hard-stop after timeout
-            if (!fresh) {
-                bool timed_out = (osc_time_snap > 0.0 &&
-                    (tick_start - osc_time_snap) >= DROPOUT_TIMEOUT);
-                for (int i = 0; i < 6; i++) {
-                    if (timed_out) {
-                        target_vel[i] = 0.0;
-                        // target stays at last position - robot holds in place
-                    }
-                    else {
-                        target_vel[i] *= DROPOUT_DECAY;
-                        target[i] += target_vel[i] * CMD_T;
-                    }
-                }
-            }
-
-            // --- Error move check ---
-            // Only trigger on fresh OSC packets: compare new target against last
-            // sent servo_pos. This catches genuine discontinuous jumps without
-            // being confused by normal robot lag during fast motion.
+            // --- Error move check (fresh packets only) ---
+            // Catches teleport-style jumps in OSC position.
             if (fresh) {
                 bool should_error = false;
                 for (int i = 0; i < 6; i++) {
-                    if (fabs(target[i] - servo_pos[i]) > ERROR_DIST_THRESH) {
+                    if (fabs(osc_pos[i] - servo_pos[i]) > ERROR_DIST_THRESH) {
                         should_error = true;
                         break;
                     }
@@ -774,59 +799,83 @@ static void servo_loop_thread() {
                 if (should_error && !error_move) {
                     error_move = true;
                     led_error_move();
-                    printf("[SERVO] ERROR MOVE: target jumped too far from last command\n");
-                    printf("  target=[%.2f %.2f %.2f %.2f %.2f %.2f]\n",
-                        target[0], target[1], target[2],
-                        target[3], target[4], target[5]);
-                    printf("  servo= [%.2f %.2f %.2f %.2f %.2f %.2f]\n",
+                    printf("[SERVO] ERROR MOVE: OSC position jumped too far\n");
+                    printf("  osc=  [%.2f %.2f %.2f %.2f %.2f %.2f]\n",
+                        osc_pos[0], osc_pos[1], osc_pos[2],
+                        osc_pos[3], osc_pos[4], osc_pos[5]);
+                    printf("  servo=[%.2f %.2f %.2f %.2f %.2f %.2f]\n",
                         servo_pos[0], servo_pos[1], servo_pos[2],
                         servo_pos[3], servo_pos[4], servo_pos[5]);
                     osc_send_string("/servo/state", "ERROR_MOVE");
                 }
-            }
-
-            if (error_move) {
-                // Clear when target is back within threshold of servo_pos
-                bool clear = true;
-                for (int i = 0; i < 6; i++) {
-                    if (fabs(target[i] - servo_pos[i]) > ERROR_CLEAR_THRESH) {
-                        clear = false;
-                        break;
+                if (error_move) {
+                    bool clear = true;
+                    for (int i = 0; i < 6; i++) {
+                        if (fabs(osc_pos[i] - servo_pos[i]) > ERROR_CLEAR_THRESH) {
+                            clear = false; break;
+                        }
+                    }
+                    if (clear) {
+                        error_move = false;
+                        led_running();
+                        printf("[SERVO] ERROR MOVE cleared\n");
+                        osc_send_string("/servo/state", "RUNNING");
                     }
                 }
-                if (clear) {
-                    error_move = false;
-                    led_running();
-                    printf("[SERVO] ERROR MOVE cleared, resuming normal speed\n");
-                    osc_send_string("/servo/state", "RUNNING");
-                }
             }
 
-            // --- Compute desired delta per joint ---
+            // --- Velocity-based control ---
+            // Snapshot tuning params once per tick (atomic reads)
+            double t_vel_deadband = g_state.vel_deadband.load();
+            double t_vel_gain = g_state.vel_gain.load();
+            double t_pos_gain = g_state.pos_gain.load();
+
             for (int i = 0; i < 6; i++) {
-                double desired_dpos = target[i] - servo_pos[i];
+                double desired_vel;
 
-                // Speed limit: error move = 10 deg/s, else normal limit
-                double dpos_limit = error_move ? MAX_DPOS_ERROR : max_dpos(i);
+                if (error_move) {
+                    // Slow crawl toward OSC position
+                    double pos_err = osc_pos[i] - servo_pos[i];
+                    desired_vel = clamp(pos_err / CMD_T, -ERROR_SPEED, ERROR_SPEED);
+                }
+                else if (timed_out) {
+                    // Hard timeout: decelerate to zero
+                    desired_vel = 0.0;
+                }
+                else if (dropout) {
+                    // Dropout: coast at current velocity, decelerating gently
+                    double dvel = -clamp(servo_vel[i],
+                        -DROPOUT_DECEL * CMD_T, DROPOUT_DECEL * CMD_T);
+                    servo_vel[i] += dvel;
+                    servo_pos[i] += servo_vel[i] * CMD_T;
+                    servo_pos[i] = clamp(servo_pos[i], JOINT_MIN[i], JOINT_MAX[i]);
+                    continue;  // skip normal control below
+                }
+                else {
+                    // Normal operation: velocity error drives acceleration,
+                    // plus a weak position correction to prevent drift.
+                    double vel_err = osc_vel[i] - servo_vel[i];
+                    double pos_err = osc_pos[i] - servo_pos[i];
 
-                // Acceleration limit: clamp velocity change
-                double desired_vel = desired_dpos / CMD_T;
-                double dvel = desired_vel - servo_vel[i];
-                dvel = clamp(dvel, -MAX_DVEL_TICK, MAX_DVEL_TICK);
-                double clamped_vel = servo_vel[i] + dvel;
+                    // Deadband: ignore tiny velocity errors (packet timing noise)
+                    if (fabs(vel_err) < t_vel_deadband)
+                        vel_err = 0.0;
 
-                // Apply speed ceiling
+                    desired_vel = servo_vel[i]
+                        + t_vel_gain * vel_err          // chase OSC velocity
+                            + t_pos_gain * pos_err * CMD_T; // soft drift correction
+                }
+
+                // Apply speed and acceleration limits
                 double max_spd = error_move ? ERROR_SPEED
                     : (i < 3 ? MAX_SPEED_J123 : MAX_SPEED_J456);
-                clamped_vel = clamp(clamped_vel, -max_spd, max_spd);
+                desired_vel = clamp(desired_vel, -max_spd, max_spd);
 
-                double actual_dpos = clamped_vel * CMD_T;
-                // Also hard-clamp position delta
-                actual_dpos = clamp(actual_dpos, -dpos_limit, dpos_limit);
+                double dvel = desired_vel - servo_vel[i];
+                dvel = clamp(dvel, -MAX_DVEL_TICK, MAX_DVEL_TICK);
+                servo_vel[i] += dvel;
 
-                servo_vel[i] = actual_dpos / CMD_T;
-                servo_pos[i] += actual_dpos;
-                // Clamp to joint limits
+                servo_pos[i] += servo_vel[i] * CMD_T;
                 servo_pos[i] = clamp(servo_pos[i], JOINT_MIN[i], JOINT_MAX[i]);
             }
 
