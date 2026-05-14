@@ -46,8 +46,8 @@ static constexpr double MAX_DVEL_TICK = MAX_ACCEL * CMD_T;
 static constexpr double ERROR_SPEED = 10.0;
 
 // Thresholds
-static constexpr double ERROR_DIST_THRESH = 5.0;   // deg - triggers error move
-static constexpr double ERROR_CLEAR_THRESH = 5.0;   // deg - exits error move
+static constexpr double ERROR_DIST_THRESH = 20.0;   // deg - triggers error move
+static constexpr double ERROR_CLEAR_THRESH = 1.0;   // deg - exits error move
 
 // After this many seconds without a packet, velocity decelerates to zero
 static constexpr double DROPOUT_TIMEOUT = 1.550;  // seconds
