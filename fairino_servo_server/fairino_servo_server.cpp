@@ -520,6 +520,14 @@ static void telemetry_thread() {
                 osc_send_int32("/robot_mode", (int32_t)robot_mode);
                 osc_send_3i("/error", (int32_t)base_error, main_err, sub_err);
 
+                // Poll end-point record button and publish
+                if (g_robot) {
+                    uint8_t btn_state = 0;
+                    errno_t btn_ret = g_robot->GetAxlePointRecordBtnState(&btn_state);
+                    if (btn_ret == 0)
+                        osc_send_int32("/robot/record_btn", (int32_t)btn_state);
+                }
+
                 // Publish servo state string
                 if (g_state.in_drag)
                     osc_send_string("/servo/state", "DRAG");
