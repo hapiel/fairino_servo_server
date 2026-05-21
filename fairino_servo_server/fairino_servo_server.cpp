@@ -31,8 +31,8 @@ static constexpr const char* OSC_OUT_IP = "127.0.0.1";
 static constexpr int         OSC_OUT_PORT = 8000;
 static constexpr int         OSC_IN_PORT = 9000;
 
-static constexpr double CMD_T = 0.006;        // ~167 Hz servo period (s)
-static constexpr double BUSY_WAIT_GUARD = 0.0002;        // busy-wait last 0.2 ms
+static constexpr double CMD_T = 0.006;          // ~167 Hz servo period (s)
+static constexpr double BUSY_WAIT_GUARD = 0.0002; // busy-wait last 0.2 ms
 
 // Speed limits (deg/s)
 static constexpr double MAX_SPEED_J123 = 149.0;
@@ -46,32 +46,26 @@ static constexpr double MAX_DVEL_TICK = MAX_ACCEL * CMD_T;
 static constexpr double ERROR_SPEED = 10.0;
 
 // Thresholds
-static constexpr double ERROR_DIST_THRESH = 20.0;   // deg - triggers error move
-static constexpr double ERROR_CLEAR_THRESH = 1.0;   // deg - exits error move
+static constexpr double ERROR_DIST_THRESH = 20.0;  // deg - triggers error move
+static constexpr double ERROR_CLEAR_THRESH = 1.0;  // deg - exits error move
 
 // After this many seconds without a packet, velocity decelerates to zero
-static constexpr double DROPOUT_TIMEOUT = 1.550;  // seconds
+static constexpr double DROPOUT_TIMEOUT = 1.550;   // seconds
 // Deceleration rate applied during dropout (deg/s^2)
-static constexpr double DROPOUT_DECEL = 200.0;    // deg/s^2
+static constexpr double DROPOUT_DECEL = 200.0;     // deg/s^2
 
-// ---- Velocity-based control tuning ----------------------------------------
-// VEL_DEADBAND: velocity errors smaller than this are ignored entirely.
-// This is the primary jitter filter - packet timing noise produces tiny
-// velocity fluctuations that never cross this threshold, so they are silently
-// discarded and the robot keeps coasting at its current speed.
-// Tune upward for smoother motion; downward for tighter OSC tracking.
-static constexpr double VEL_DEADBAND = 5.0;       // deg/s
-
-// VEL_GAIN: how aggressively to chase the OSC velocity each tick.
-// 1.0 = snap to desired velocity immediately (within accel limits).
-// 0.1 = approach it slowly over ~10 ticks.
-static constexpr double VEL_GAIN = 0.3;
-
-// POS_GAIN: soft spring pulling servo_pos back toward OSC position (1/s).
-// Prevents slow drift without causing jitter. Acts like a very weak
-// position controller layered under the velocity controller.
-// At 1.0 a 1-degree drift is corrected at 1 deg/s (closed in ~1 second).
-static constexpr double POS_GAIN = 2.0;           // deg/s per deg of error
+// ---- PID control tuning ---------------------------------------------------
+// P: proportional to position error — drives fast initial response.
+// I: integrates residual error over time — eliminates steady-state offset
+//    and the slow 20-second tail you'd get from P alone.
+// D: derivative of position error — damps overshoot, acts as a smart filter
+//    that replaces the crude velocity deadband.
+// I_MAX: anti-windup clamp — prevents the integrator from saturating when the
+//    robot is blocked or at a joint limit for a long time.
+static constexpr double PID_P = 17.0;   // deg/s per deg of error
+static constexpr double PID_I = 0.0;   // deg/s per (deg * s) accumulated
+static constexpr double PID_D = 0.0;   // deg/s per (deg/s) error rate
+static constexpr double PID_I_MAX = 20.0;  // anti-windup clamp (deg*s)
 
 // Joint position limits (degrees)
 static constexpr double JOINT_MIN[6] = { -174.9, -264.9, -159.9, -264.9, -174.9, -359.9 };
@@ -96,7 +90,6 @@ struct SharedState {
     // --- OSC Listener writes, Servo Loop reads ---
     std::mutex   osc_mutex;
     double       osc_target[6] = {};
-    double       osc_velocity[6] = {};
     double       osc_received_time = -1.0;  // <0 means never received
 
     // --- Command flags (atomic) ---
@@ -122,12 +115,12 @@ struct SharedState {
 
     // --- Drag detection ---
     std::atomic<bool> drag_enter_detected{ false };  // telemetry -> servo loop
-    std::atomic<bool> drag_exit_detected{ false };  // telemetry -> servo loop
+    std::atomic<bool> drag_exit_detected{ false };   // telemetry -> servo loop
 
-    // --- Runtime-tunable control params (atomic, set via OSC /servo/tune) ---
-    std::atomic<double> vel_deadband{ VEL_DEADBAND };
-    std::atomic<double> vel_gain{ VEL_GAIN };
-    std::atomic<double> pos_gain{ POS_GAIN };
+    // --- Runtime-tunable PID params (atomic, set via OSC /servo/tune) ---
+    std::atomic<double> pid_p{ PID_P };
+    std::atomic<double> pid_i{ PID_I };
+    std::atomic<double> pid_d{ PID_D };
 };
 
 static SharedState g_state;
@@ -178,16 +171,13 @@ static SOCKET g_osc_out_sock = INVALID_SOCKET;
 static SOCKET g_osc_in_sock = INVALID_SOCKET;
 static struct sockaddr_in g_osc_out_addr;
 
-// Pad length to next 4-byte boundary
 static int osc_pad(int len) { return (len + 3) & ~3; }
 
-// Write a 4-byte big-endian uint32
 static void write_u32(char* buf, uint32_t val) {
     val = htonl(val);
     memcpy(buf, &val, 4);
 }
 
-// Write a big-endian float32
 static int osc_write_float(char* buf, int pos, float val) {
     uint32_t raw;
     memcpy(&raw, &val, 4);
@@ -195,13 +185,11 @@ static int osc_write_float(char* buf, int pos, float val) {
     return pos + 4;
 }
 
-// Write a big-endian int32
 static int osc_write_int32(char* buf, int pos, int32_t val) {
     write_u32(buf + pos, (uint32_t)val);
     return pos + 4;
 }
 
-// Write OSC address + type tag preamble, return position after tag string
 static int osc_write_header(char* buf, const char* address, const char* typetag) {
     int pos = 0;
     int alen = (int)strlen(address) + 1;
@@ -219,7 +207,6 @@ static void osc_send(const char* buf, int len) {
         (struct sockaddr*)&g_osc_out_addr, sizeof(g_osc_out_addr));
 }
 
-// Send a single float
 static void osc_send_float(const char* address, float value) {
     char buf[128] = {};
     int pos = osc_write_header(buf, address, ",f");
@@ -227,7 +214,6 @@ static void osc_send_float(const char* address, float value) {
     osc_send(buf, pos);
 }
 
-// Send 6 floats (joint array)
 static void osc_send_6f(const char* address, const double vals[6]) {
     char buf[256] = {};
     int pos = osc_write_header(buf, address, ",ffffff");
@@ -236,7 +222,6 @@ static void osc_send_6f(const char* address, const double vals[6]) {
     osc_send(buf, pos);
 }
 
-// Send 3 int32s
 static void osc_send_3i(const char* address, int32_t a, int32_t b, int32_t c) {
     char buf[128] = {};
     int pos = osc_write_header(buf, address, ",iii");
@@ -246,7 +231,6 @@ static void osc_send_3i(const char* address, int32_t a, int32_t b, int32_t c) {
     osc_send(buf, pos);
 }
 
-// Send a single int32
 static void osc_send_int32(const char* address, int32_t val) {
     char buf[128] = {};
     int pos = osc_write_header(buf, address, ",i");
@@ -254,7 +238,6 @@ static void osc_send_int32(const char* address, int32_t val) {
     osc_send(buf, pos);
 }
 
-// Send a string
 static void osc_send_string(const char* address, const char* str) {
     char buf[256] = {};
     int pos = osc_write_header(buf, address, ",s");
@@ -302,7 +285,6 @@ void UDPFrameCallBack(int, int, int, int, std::string) {}
 //  OSC Listener Thread
 // ============================================================
 
-// Parse a 4-byte big-endian float from buf at offset pos
 static float read_be_float(const char* buf, int pos) {
     uint32_t raw;
     memcpy(&raw, buf + pos, 4);
@@ -317,7 +299,6 @@ static void osc_listener_thread() {
     struct sockaddr_in sender;
     int sender_len = sizeof(sender);
 
-    // Set socket to non-blocking so we can poll g_running
     u_long mode = 1;
     ioctlsocket(g_osc_in_sock, FIONBIO, &mode);
 
@@ -330,12 +311,10 @@ static void osc_listener_thread() {
         }
         buf[len] = 0;
 
-        // Parse OSC address
         const char* address = buf;
         int addr_padded = osc_pad((int)strlen(address) + 1);
         if (addr_padded >= len) continue;
 
-        // Parse type tag
         const char* typetag = buf + addr_padded;
         int tag_padded = osc_pad((int)strlen(typetag) + 1);
         int data_start = addr_padded + tag_padded;
@@ -350,13 +329,6 @@ static void osc_listener_thread() {
             double t = now_sec();
             std::unique_lock<std::mutex> lock(g_state.osc_mutex, std::try_to_lock);
             if (lock.owns_lock()) {
-                double dt = (g_state.osc_received_time > 0.0)
-                    ? (t - g_state.osc_received_time) : CMD_T;
-                if (dt > 0.0) {
-                    for (int i = 0; i < 6; i++)
-                        g_state.osc_velocity[i] =
-                        ((double)targets[i] - g_state.osc_target[i]) / dt;
-                }
                 for (int i = 0; i < 6; i++)
                     g_state.osc_target[i] = (double)targets[i];
                 g_state.osc_received_time = t;
@@ -387,22 +359,22 @@ static void osc_listener_thread() {
             g_state.reset_error_requested = true;
         }
         else if (strcmp(address, "/servo/tune") == 0) {
-            // Expect 3 floats: vel_deadband, vel_gain, pos_gain
+            // Expect 3 floats: pid_p, pid_i, pid_d
             if (len < data_start + 12) continue;
-            float vd = read_be_float(buf, data_start + 0);
-            float vg = read_be_float(buf, data_start + 4);
-            float pg = read_be_float(buf, data_start + 8);
-            g_state.vel_deadband = (double)vd;
-            g_state.vel_gain = (double)vg;
-            g_state.pos_gain = (double)pg;
-            printf("[TUNE] vel_deadband=%.3f  vel_gain=%.3f  pos_gain=%.3f\n",
-                (double)vd, (double)vg, (double)pg);
+            float p = read_be_float(buf, data_start + 0);
+            float i = read_be_float(buf, data_start + 4);
+            float d = read_be_float(buf, data_start + 8);
+            g_state.pid_p = (double)p;
+            g_state.pid_i = (double)i;
+            g_state.pid_d = (double)d;
+            printf("[TUNE] pid_p=%.3f  pid_i=%.3f  pid_d=%.3f\n",
+                (double)p, (double)i, (double)d);
             // Echo back so the sender can confirm
             char echo[256] = {};
             int pos = osc_write_header(echo, "/servo/tune", ",fff");
-            pos = osc_write_float(echo, pos, vd);
-            pos = osc_write_float(echo, pos, vg);
-            pos = osc_write_float(echo, pos, pg);
+            pos = osc_write_float(echo, pos, p);
+            pos = osc_write_float(echo, pos, i);
+            pos = osc_write_float(echo, pos, d);
             osc_send(echo, pos);
         }
     }
@@ -416,7 +388,6 @@ static void telemetry_thread() {
     bool was_in_drag = false;
 
     while (g_running) {
-        // Connect TCP
         SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
         struct sockaddr_in addr = {};
         addr.sin_family = AF_INET;
@@ -431,7 +402,6 @@ static void telemetry_thread() {
         }
         printf("[TELEM] Connected to high-speed stream (port %d)\n", ROBOT_PORT_TELEM);
 
-        // Set receive timeout so we can check g_running periodically
         DWORD timeout_ms = 500;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
             (const char*)&timeout_ms, sizeof(timeout_ms));
@@ -449,14 +419,12 @@ static void telemetry_thread() {
                     g_state.actual_pos_valid = false;
                     break;
                 }
-                continue; // timeout, loop to check g_running
+                continue;
             }
 
             buffer.insert(buffer.end(), chunk, chunk + received);
 
-            // Process complete frames
             while (buffer.size() >= 5) {
-                // Find 0x5A5A header
                 size_t hdr = std::string::npos;
                 for (size_t i = 0; i + 1 < buffer.size(); i++) {
                     if (buffer[i] == 0x5A && buffer[i + 1] == 0x5A) {
@@ -475,13 +443,11 @@ static void telemetry_thread() {
 
                 uint16_t data_len;
                 memcpy(&data_len, buffer.data() + 3, 2);
-                // little-endian already on x86
                 size_t total = 5 + data_len + 2;
                 if (buffer.size() < total) break;
 
                 const uint8_t* pkt = buffer.data();
 
-                // Unpack fields
                 uint8_t  base_error = pkt[6];
                 uint8_t  robot_mode = pkt[7];
                 double   joints[6], tcp[6], torques[6], ft[6];
@@ -494,7 +460,6 @@ static void telemetry_thread() {
                 memcpy(&main_err, pkt + 314, 4);
                 memcpy(&sub_err, pkt + 318, 4);
 
-                // Update shared actual position
                 {
                     std::unique_lock<std::mutex> lock(g_state.telem_mutex);
                     memcpy(g_state.actual_joint_pos, joints, sizeof(joints));
@@ -502,17 +467,13 @@ static void telemetry_thread() {
                 }
                 g_state.robot_mode = (int)robot_mode;
 
-                // Drag detection
                 bool currently_drag = (robot_mode == 2);
-                if (currently_drag && !was_in_drag) {
+                if (currently_drag && !was_in_drag)
                     g_state.drag_enter_detected = true;
-                }
-                else if (!currently_drag && was_in_drag) {
+                else if (!currently_drag && was_in_drag)
                     g_state.drag_exit_detected = true;
-                }
                 was_in_drag = currently_drag;
 
-                // Publish telemetry OSC
                 osc_send_6f("/j_pos", joints);
                 osc_send_6f("/tcp_pos", tcp);
                 osc_send_6f("/j_torq", torques);
@@ -520,7 +481,6 @@ static void telemetry_thread() {
                 osc_send_int32("/robot_mode", (int32_t)robot_mode);
                 osc_send_3i("/error", (int32_t)base_error, main_err, sub_err);
 
-                // Poll end-point record button and publish
                 if (g_robot) {
                     uint8_t btn_state = 0;
                     errno_t btn_ret = g_robot->GetAxlePointRecordBtnState(&btn_state);
@@ -528,7 +488,6 @@ static void telemetry_thread() {
                         osc_send_int32("/robot/record_btn", (int32_t)btn_state);
                 }
 
-                // Publish servo state string
                 if (g_state.in_drag)
                     osc_send_string("/servo/state", "DRAG");
                 else
@@ -544,7 +503,7 @@ static void telemetry_thread() {
 }
 
 // ============================================================
-//  Helpers: clamp, max speed per joint
+//  Helpers
 // ============================================================
 
 static double clamp(double val, double lo, double hi) {
@@ -595,7 +554,6 @@ static void exit_drag() {
         printf("[DRAG] Restoring servo (RUNNING)\n");
         do_servo_move_start();
         g_state.servo_state = ServoState::RUNNING;
-        // Error move check happens naturally next tick
     }
     else {
         printf("[DRAG] Restoring to IDLE\n");
@@ -611,20 +569,19 @@ static void exit_drag() {
 static void servo_loop_thread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
-    // Local servo state
     ServoState state = ServoState::IDLE;
-    bool       error_move = false;   // sub-mode of RUNNING
+    bool       error_move = false;
 
     // Per-joint tracking
-    double servo_pos[6] = {};   // current commanded position (deg)
-    double servo_vel[6] = {};   // current commanded velocity (deg/s)
+    double servo_pos[6] = {};  // current commanded position (deg)
+    double servo_vel[6] = {};  // current commanded velocity (deg/s)
+    double pid_integral[6] = {};  // accumulated position error (deg*s) — I term
+    double prev_pos_err[6] = {};  // previous tick's error for D term
 
-    // Snapshot of OSC state for this tick (raw from shared state)
-    double osc_pos[6] = {};    // latest OSC target position
-    double osc_vel[6] = {};    // velocity derived from consecutive OSC packets
+    // Snapshot of OSC state for this tick
+    double osc_pos[6] = {};
     double osc_time_snap = -1.0;
 
-    // ExaxisPos / other ServoJ params
     ExaxisPos epos = {};
     float acc = 0.0f, vel = 0.0f, filterT = 0.0f, gain = 0.0f;
     int   cmdID = 0;
@@ -644,7 +601,7 @@ static void servo_loop_thread() {
         }
 
         // -----------------------------------------------
-        //  Handle drag entry/exit flags first
+        //  Handle drag entry/exit flags
         // -----------------------------------------------
         if (g_state.drag_enter_detected.exchange(false)) {
             if (!g_state.in_drag)
@@ -671,34 +628,26 @@ static void servo_loop_thread() {
             }
         }
 
-        // Robot enable/disable and stop motion (handled regardless of servo state)
+        // Robot enable/disable/stop
         if (g_state.robot_enable_requested.exchange(false)) {
             errno_t ret = g_robot->RobotEnable(1);
-            if (ret != 0)
-                printf("[ROBOT] RobotEnable(1) failed: %d\n", ret);
-            else
-                printf("[ROBOT] Robot enabled\n");
+            if (ret != 0) printf("[ROBOT] RobotEnable(1) failed: %d\n", ret);
+            else          printf("[ROBOT] Robot enabled\n");
         }
         if (g_state.robot_disable_requested.exchange(false)) {
             errno_t ret = g_robot->RobotEnable(0);
-            if (ret != 0)
-                printf("[ROBOT] RobotEnable(0) failed: %d\n", ret);
-            else
-                printf("[ROBOT] Robot disabled\n");
+            if (ret != 0) printf("[ROBOT] RobotEnable(0) failed: %d\n", ret);
+            else          printf("[ROBOT] Robot disabled\n");
         }
         if (g_state.stop_motion_requested.exchange(false)) {
             errno_t ret = g_robot->StopMotion();
-            if (ret != 0)
-                printf("[ROBOT] StopMotion failed: %d\n", ret);
-            else
-                printf("[ROBOT] StopMotion called\n");
+            if (ret != 0) printf("[ROBOT] StopMotion failed: %d\n", ret);
+            else          printf("[ROBOT] StopMotion called\n");
         }
         if (g_state.reset_error_requested.exchange(false)) {
             errno_t ret = g_robot->ResetAllError();
-            if (ret != 0)
-                printf("[ROBOT] ResetAllError failed: %d\n", ret);
-            else
-                printf("[ROBOT] ResetAllError called\n");
+            if (ret != 0) printf("[ROBOT] ResetAllError failed: %d\n", ret);
+            else          printf("[ROBOT] ResetAllError called\n");
         }
 
         // While in drag, do nothing else
@@ -718,13 +667,15 @@ static void servo_loop_thread() {
                 state = ServoState::IDLE;
                 error_move = false;
                 g_state.servo_state = state;
+                // Reset PID state so the next enable starts clean
+                memset(pid_integral, 0, sizeof(pid_integral));
+                memset(prev_pos_err, 0, sizeof(prev_pos_err));
                 osc_send_string("/servo/state", servo_state_name(state));
             }
         }
 
         if (g_state.servo_enable_requested.exchange(false)) {
             if (state == ServoState::IDLE) {
-                // Wait for valid telemetry
                 bool valid = false;
                 {
                     std::unique_lock<std::mutex> lock(g_state.telem_mutex);
@@ -736,16 +687,17 @@ static void servo_loop_thread() {
                     printf("[SERVO] Cannot enable: no telemetry yet\n");
                 }
                 else {
-                    // Reset OSC state so previous session's target/timestamp are ignored
+                    // Seed OSC target with actual position so the PID starts
+                    // with zero error and no integrator kick.
                     {
                         std::unique_lock<std::mutex> lock(g_state.osc_mutex);
                         memcpy(g_state.osc_target, servo_pos, sizeof(servo_pos));
-                        memset(g_state.osc_velocity, 0, sizeof(g_state.osc_velocity));
                         g_state.osc_received_time = -1.0;
                     }
                     memset(servo_vel, 0, sizeof(servo_vel));
+                    memset(pid_integral, 0, sizeof(pid_integral));
+                    memset(prev_pos_err, 0, sizeof(prev_pos_err));
                     memcpy(osc_pos, servo_pos, sizeof(osc_pos));
-                    memset(osc_vel, 0, sizeof(osc_vel));
                     osc_time_snap = -1.0;
                     cmdID = 0;
                     do_servo_move_start();
@@ -764,12 +716,11 @@ static void servo_loop_thread() {
         // -----------------------------------------------
         if (state == ServoState::RUNNING || state == ServoState::ERROR_MOVE) {
 
-            // Snapshot OSC state (try_lock - skip update if contended)
+            // Snapshot OSC state (try_lock — skip if contended)
             {
                 std::unique_lock<std::mutex> lock(g_state.osc_mutex, std::try_to_lock);
                 if (lock.owns_lock()) {
                     memcpy(osc_pos, g_state.osc_target, sizeof(osc_pos));
-                    memcpy(osc_vel, g_state.osc_velocity, sizeof(osc_vel));
                     osc_time_snap = g_state.osc_received_time;
                 }
             }
@@ -795,7 +746,6 @@ static void servo_loop_thread() {
                 (tick_start - osc_time_snap) >= DROPOUT_TIMEOUT);
 
             // --- Error move check (fresh packets only) ---
-            // Catches teleport-style jumps in OSC position.
             if (fresh) {
                 bool should_error = false;
                 for (int i = 0; i < 6; i++) {
@@ -832,46 +782,61 @@ static void servo_loop_thread() {
                 }
             }
 
-            // --- Velocity-based control ---
-            // Snapshot tuning params once per tick (atomic reads)
-            double t_vel_deadband = g_state.vel_deadband.load();
-            double t_vel_gain = g_state.vel_gain.load();
-            double t_pos_gain = g_state.pos_gain.load();
+            // --- PID control ---
+            // Read tuning params once per tick (atomic)
+            double t_p = g_state.pid_p.load();
+            double t_i = g_state.pid_i.load();
+            double t_d = g_state.pid_d.load();
 
             for (int i = 0; i < 6; i++) {
                 double desired_vel;
 
                 if (error_move) {
-                    // Slow crawl toward OSC position
+                    // Slow crawl toward OSC position — bypass PID entirely.
+                    // We don't want the integrator winding up during a large
+                    // jump, so we also clear it here.
                     double pos_err = osc_pos[i] - servo_pos[i];
                     desired_vel = clamp(pos_err / CMD_T, -ERROR_SPEED, ERROR_SPEED);
+                    pid_integral[i] = 0.0;
+                    prev_pos_err[i] = pos_err;
                 }
                 else if (timed_out) {
-                    // Hard timeout: decelerate to zero
+                    // Hard timeout: decelerate to zero and let integrator drain.
                     desired_vel = 0.0;
+                    pid_integral[i] = 0.0;
+                    prev_pos_err[i] = 0.0;
                 }
                 else if (dropout) {
-                    // Dropout: coast at current velocity, decelerating gently
+                    // Short dropout: coast and decelerate gently.
+                    // Don't touch the integrator — it will naturally correct
+                    // any drift once packets resume.
                     double dvel = -clamp(servo_vel[i],
                         -DROPOUT_DECEL * CMD_T, DROPOUT_DECEL * CMD_T);
                     servo_vel[i] += dvel;
                     servo_pos[i] += servo_vel[i] * CMD_T;
                     servo_pos[i] = clamp(servo_pos[i], JOINT_MIN[i], JOINT_MAX[i]);
-                    continue;  // skip normal control below
+                    continue;  // skip normal PID below
                 }
                 else {
-                    // Normal operation: velocity error drives acceleration,
-                    // plus a weak position correction to prevent drift.
-                    double vel_err = osc_vel[i] - servo_vel[i];
+                    // Normal operation — full PID on position error.
+                    //
+                    // P: proportional correction (fast response)
+                    // I: accumulated error drives out steady-state offset
+                    // D: rate of change damps overshoot (acts like a smart
+                    //    filter that replaces the old crude deadband)
                     double pos_err = osc_pos[i] - servo_pos[i];
 
-                    // Deadband: ignore tiny velocity errors (packet timing noise)
-                    if (fabs(vel_err) < t_vel_deadband)
-                        vel_err = 0.0;
+                    // Integrate error over time (with anti-windup clamp)
+                    pid_integral[i] += pos_err * CMD_T;
+                    pid_integral[i] = clamp(pid_integral[i], -PID_I_MAX, PID_I_MAX);
 
-                    desired_vel = servo_vel[i]
-                        + t_vel_gain * vel_err          // chase OSC velocity
-                            + t_pos_gain * pos_err * CMD_T; // soft drift correction
+                    // Derivative: rate of change of error (finite difference)
+                    double pos_err_dot = (pos_err - prev_pos_err[i]) / CMD_T;
+                    prev_pos_err[i] = pos_err;
+
+                    desired_vel = t_p * pos_err
+                        + t_i * pid_integral[i]
+                        + t_d * pos_err_dot;
                 }
 
                 // Apply speed and acceleration limits
@@ -895,7 +860,6 @@ static void servo_loop_thread() {
             g_robot->ServoJ(&j, &epos, acc, vel, (float)CMD_T, filterT, gain, cmdID, 1);
             cmdID++;
 
-            // Publish loop interval
             osc_send_float("/servo/loop_interval", (float)(tick_start - last_tick_end));
         }
 
@@ -926,7 +890,6 @@ static void servo_loop_thread() {
 int main() {
     signal(SIGINT, handle_sigint);
 
-    // Windows timer resolution
     timeBeginPeriod(1);
 
     // ---- Winsock init ----
@@ -961,7 +924,6 @@ int main() {
     robot.LoggerInit();
     robot.SetLoggerLevel(1);
 
-    // Connect RPC with retry
     {
         int rpc_ret = -1;
         while (g_running && rpc_ret != 0) {
@@ -979,12 +941,10 @@ int main() {
         led_idle();
     }
 
-    // Start threads (always started so they can be joined cleanly)
     std::thread t_telem(telemetry_thread);
     std::thread t_osc(osc_listener_thread);
 
     if (g_running) {
-        // Wait for first telemetry frame
         printf("[MAIN] Waiting for telemetry...\n");
         while (g_running) {
             std::unique_lock<std::mutex> lock(g_state.telem_mutex);
@@ -1000,7 +960,6 @@ int main() {
         t_servo.join();
     }
 
-    // Shutdown
     g_running = false;
     printf("[MAIN] Shutting down...\n");
 
